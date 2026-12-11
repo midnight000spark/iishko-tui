@@ -2,13 +2,14 @@ import { Buffer } from "node:buffer"
 import { createHash, randomUUID } from "node:crypto"
 import { constants } from "node:fs"
 import type { Stats } from "node:fs"
-import { lstat, open, realpath, rename, unlink } from "node:fs/promises"
+import { lstat, open, readdir, realpath, rename, unlink } from "node:fs/promises"
 import type { FileHandle } from "node:fs/promises"
-import { isAbsolute, resolve } from "node:path"
+import { basename, dirname, isAbsolute, resolve } from "node:path"
 import { MAX_CONFIG_BYTES, modelEntries, parseConfig, replaceModels } from "./config-document.js"
 import { createFileSecurity } from "./windows-acl.js"
 
 const MAX_AGE = 60 * 60 * 1000
+const BACKUP_WARN_THRESHOLD = 20
 const FIELDS = ["path", "providerID", "beforeHash", "after", "summary", "createdAt", "identity"] as const
 // Windows has no O_NOFOLLOW equivalent here; lstat/realpath/node checks remain mandatory.
 const READ_FLAGS = constants.O_RDONLY | (process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0))
@@ -209,11 +210,11 @@ async function checkOwned(file: OwnedFile, signal?: AbortSignal): Promise<void> 
   if (!sameNode(file.info, opened) || opened.nlink !== 1) throw new Error("Служебный файл обновления изменён.")
 }
 
-async function checkLock(file: OwnedFile, token: string, signal?: AbortSignal): Promise<void> {
+async function checkLock(file: OwnedFile, lockPayload: string, signal?: AbortSignal): Promise<void> {
   abort(signal)
   const info = await lstat(file.path)
   abort(signal)
-  if (!info.isFile() || !sameNode(file.info, info) || info.size !== Buffer.byteLength(token)) {
+  if (!info.isFile() || !sameNode(file.info, info) || info.size !== Buffer.byteLength(lockPayload)) {
     throw new Error("Блокировка обновления изменена.")
   }
   const handle = await open(file.path, READ_FLAGS)
@@ -222,27 +223,33 @@ async function checkLock(file: OwnedFile, token: string, signal?: AbortSignal): 
     const opened = await handle.stat()
     abort(signal)
     if (!sameNode(file.info, opened)) throw new Error("Блокировка обновления изменена.")
-    const bytes = Buffer.alloc(Buffer.byteLength(token) + 1)
+    const bytes = Buffer.alloc(Buffer.byteLength(lockPayload) + 1)
     const result = await handle.read(bytes, 0, bytes.length, 0)
     abort(signal)
-    if (bytes.subarray(0, result.bytesRead).toString("utf8") !== token) throw new Error("Блокировка обновления изменена.")
+    if (bytes.subarray(0, result.bytesRead).toString("utf8") !== lockPayload) throw new Error("Блокировка обновления изменена.")
   } finally { await handle.close() }
 }
 
-async function removeOwned(file: OwnedFile, remove: (path: string) => Promise<void>, token?: string): Promise<void> {
+async function removeOwned(
+  file: OwnedFile,
+  remove: (path: string) => Promise<void>,
+  lockPayload?: string,
+  requireNonEmpty = false,
+): Promise<void> {
   try {
     const info = await lstat(file.path)
     if (!info.isFile() || !sameNode(file.info, info)) return
-    if (token !== undefined) {
-      if (info.size > Buffer.byteLength(token)) return
+    if (lockPayload !== undefined) {
+      if (info.size > Buffer.byteLength(lockPayload)) return
       const handle = await open(file.path, READ_FLAGS)
       try {
         if (!sameNode(file.info, await handle.stat())) return
-        const bytes = Buffer.alloc(Buffer.byteLength(token) + 1)
+        const bytes = Buffer.alloc(Buffer.byteLength(lockPayload) + 1)
         const result = await handle.read(bytes, 0, bytes.length, 0)
         const content = bytes.subarray(0, result.bytesRead).toString("utf8")
-        // A failed write can leave an empty/partial own token. Foreign contents stay untouched.
-        if (!token.startsWith(content)) return
+        // После успешной записи лока пустой файл на переиспользованном inode не удаляем.
+        if (requireNonEmpty && content.length === 0) return
+        if (!lockPayload.startsWith(content)) return
       } finally { await handle.close() }
     }
     await remove(file.path)
@@ -267,7 +274,9 @@ async function execute(prepared: PreparedUpdate, expected: string, options: Appl
   const preview = snapshot(prepared, expected)
   fresh(preview.createdAt, now())
   const token = randomUUID()
+  const lockPayload = JSON.stringify({ token, pid: process.pid, createdAt: now() })
   let lock: OwnedFile | undefined
+  let lockWriteCompleted = false
   let temp: OwnedFile | undefined
   let backup: OwnedFile | undefined
   let backupComplete = false
@@ -280,7 +289,8 @@ async function execute(prepared: PreparedUpdate, expected: string, options: Appl
     lock = await owned(`${preview.path}.iishko.lock`)
     abort(signal)
     // Track the bytes we own even if sync or cancellation subsequently fails.
-    await (dependencies.write ? dependencies.write(lock.handle, token) : lock.handle.writeFile(token))
+    await (dependencies.write ? dependencies.write(lock.handle, lockPayload) : lock.handle.writeFile(lockPayload))
+    lockWriteCompleted = true
     abort(signal)
     await (dependencies.sync ? dependencies.sync(lock.handle) : lock.handle.sync())
     abort(signal)
@@ -321,7 +331,7 @@ async function execute(prepared: PreparedUpdate, expected: string, options: Appl
     abort(signal)
     await temp.handle.close()
     abort(signal)
-    await checkLock(lock, token, signal)
+    await checkLock(lock, lockPayload, signal)
     abort(signal)
     await security.verify(signal)
     abort(signal)
@@ -337,6 +347,13 @@ async function execute(prepared: PreparedUpdate, expected: string, options: Appl
     await dependencies.rename(temp.path, preview.path)
     committed = true
     result = { backupPath }
+    try {
+      const prefix = `${basename(preview.path)}.iishko-`
+      const backups = (await readdir(dirname(preview.path))).filter((name) => name.startsWith(prefix) && name.endsWith(".bak"))
+      if (backups.length > BACKUP_WARN_THRESHOLD) {
+        result.warning = `Рядом с конфигом накопилось ${backups.length} файлов бэкапов; при желании очистите старые вручную.`
+      }
+    } catch { /* Best-effort advisory; never fail a committed write. */ }
     return result
   } catch (error) {
     abort(signal)
@@ -352,12 +369,23 @@ async function execute(prepared: PreparedUpdate, expected: string, options: Appl
       } catch { /* Handles normally already closed before commit. Removal is still attempted. */ }
       const needsRemoval = file === lock || (file === temp && !committed) || (file === backup && !backupComplete)
       if (!needsRemoval) continue
-      try { await removeOwned(file, remove, file === lock ? token : undefined) }
+      try {
+        await removeOwned(
+          file,
+          remove,
+          file === lock ? lockPayload : undefined,
+          file === lock && lockWriteCompleted,
+        )
+      }
       catch { cleanupFailed = true }
     }
     if (cleanupFailed) {
       const warning = "Не удалось убрать служебный файл обновления. Проверьте блокировку перед повтором."
-      if (committed && result) result.warning = `Конфигурация обновлена. ${warning}`
+      if (committed && result) {
+        result.warning = result.warning
+          ? `Конфигурация обновлена. ${warning} ${result.warning}`
+          : `Конфигурация обновлена. ${warning}`
+      }
       else throw new Error(warning)
     }
   }

@@ -8,6 +8,8 @@ import type { AnySchema, Options } from "ajv"
 const MAX_BYTES = 4 * 1024 * 1024
 const MAX_DEPTH = 64
 const MAX_NODES = 200_000
+const MAX_PATTERN_LENGTH = 512
+const MAX_PATTERNS = 500
 export const MODEL_SCHEMA_ID = "https://models.dev/model-schema.json"
 const OPTIONS: Options = {
   strict: false,
@@ -26,7 +28,8 @@ function inspect(value: unknown, schema: boolean, allowModelRef = false): void {
   const active = new Set<object>()
   let nodes = 0
   let bytes = 0
-  function visit(item: unknown, depth: number): void {
+  let patterns = 0
+  function visit(item: unknown, depth: number, inPatternProps = false): void {
     if (++nodes > MAX_NODES || depth > MAX_DEPTH) throw new Error("limit")
     if (typeof item === "string") bytes += Buffer.byteLength(item, "utf8")
     else if (item === null || typeof item === "boolean") bytes += 5
@@ -41,13 +44,21 @@ function inspect(value: unknown, schema: boolean, allowModelRef = false): void {
         if (!descriptor.enumerable) continue
         if (!("value" in descriptor)) throw new Error("accessor")
         bytes += Buffer.byteLength(key, "utf8") + 4
+        if (schema && inPatternProps) {
+          if (++patterns > MAX_PATTERNS || key.length > MAX_PATTERN_LENGTH) throw new Error("pattern")
+        }
+        if (schema && key === "pattern" && typeof descriptor.value === "string") {
+          if (++patterns > MAX_PATTERNS || descriptor.value.length > MAX_PATTERN_LENGTH) throw new Error("pattern")
+        }
         if (schema && key === "$async") throw new Error("async")
         if (schema && ["$ref", "$dynamicRef", "$recursiveRef"].includes(key)) {
           const reference: unknown = descriptor.value
           if (typeof reference !== "string" || (!reference.startsWith("#")
-            && !(allowModelRef && reference.startsWith(`${MODEL_SCHEMA_ID}#`)))) throw new Error("reference")
+            && !(allowModelRef && (reference === MODEL_SCHEMA_ID || reference.startsWith(`${MODEL_SCHEMA_ID}#`))))) {
+            throw new Error("reference")
+          }
         }
-        visit(descriptor.value, depth + 1)
+        visit(descriptor.value, depth + 1, schema && key === "patternProperties" && typeof descriptor.value === "object" && descriptor.value !== null && !Array.isArray(descriptor.value))
       }
       active.delete(item)
     } else throw new Error("json")
@@ -80,7 +91,7 @@ export function createSchemaValidator(schema: unknown, modelSchema?: unknown): (
     const ajv = new Constructor({ ...OPTIONS })
     addFormats(ajv)
     if (modelSchema !== undefined) {
-      inspect(modelSchema, true)
+      inspect(modelSchema, true, true)
       if (typeof modelSchema !== "object" || modelSchema === null || Array.isArray(modelSchema)
         || !("$id" in modelSchema) || modelSchema.$id !== MODEL_SCHEMA_ID) throw new Error("dependency")
       ajv.addSchema(JSON.parse(JSON.stringify(modelSchema)) as AnySchema, MODEL_SCHEMA_ID)

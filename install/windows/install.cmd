@@ -5,7 +5,7 @@ echo No administrator rights, downloads, credentials or configuration edits are 
 echo PowerShell execution policy is relaxed ONLY for this installer process.
 echo Organization-managed policy is not changed. Read README.md before continuing.
 echo.
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
 set "result=%ERRORLEVEL%"
 echo.
 if not "%result%"=="0" echo Installation did not complete. Read the message above.

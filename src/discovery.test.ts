@@ -77,4 +77,15 @@ describe("local configuration discovery", () => {
     await writeFile(global, JSON.stringify({ providers: { selected: { name: "Override" } } }))
     await expect(discoverAccounts(options)).rejects.toThrow("нескольких")
   }))
+
+  test("accepts OPENCODE_CONFIG as an eligible local target when unambiguous", async () => fixture(async (dir) => {
+    const customPath = join(dir, "custom-opencode.jsonc")
+    await writeFile(customPath, JSON.stringify({ providers: { personal: account } }))
+    const found = await discoverAccounts({
+      paths: [customPath],
+      home: join(dir, "home"),
+      env: { OPENCODE_CONFIG: customPath },
+    })
+    expect(found).toEqual([{ providerID: "personal", label: "Личный", path: customPath, models: account.models }])
+  }))
 })

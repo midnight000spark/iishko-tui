@@ -51,4 +51,22 @@ describe("config document", () => {
     expect(() => modelEntries(text, "a")).toThrow("exact supported range")
     expect(() => replaceModels(text, "a", { m: {} })).toThrow("exact supported range")
   })
+
+  test("preserves document indentation (2-space, 4-space, tabs and minified)", () => {
+    const two = JSON.stringify({ providers: { a: { models: { old: {} } } } }, null, 2)
+    const afterTwo = replaceModels(two, "a", { next: { name: "N" } })
+    expect(afterTwo).toContain('\n        "next": {\n          "name": "N"\n        }\n      }')
+
+    const four = JSON.stringify({ providers: { a: { models: { old: {} } } } }, null, 4)
+    const afterFour = replaceModels(four, "a", { next: { name: "N" } })
+    expect(afterFour).toContain('\n                "next": {\n                    "name": "N"\n                }\n            }')
+
+    const tabbed = JSON.stringify({ providers: { a: { models: { old: {} } } } }, null, "\t")
+    const afterTab = replaceModels(tabbed, "a", { next: { name: "N" } })
+    expect(afterTab).toContain('\n\t\t\t\t"next": {\n\t\t\t\t\t"name": "N"\n\t\t\t\t}\n\t\t\t}')
+
+    const mini = JSON.stringify({ providers: { a: { models: { old: {} } } } })
+    const afterMini = replaceModels(mini, "a", { next: { name: "N" } })
+    expect(afterMini).not.toContain("\n")
+  })
 })

@@ -183,6 +183,32 @@ describe("ранги", () => {
     expect([...ranks]).toEqual([["a&b", ["t1", "t3"]], ["no-ranks", []]])
   })
 
+  test("parseRanksHtml очищает бейджи, незакрытые теги HTML5, кавычки в атрибутах и таблицы без 6 колонок", () => {
+    const html = [
+      "<table><tr><th>Тариф</th><th>Уровень</th></tr><tr><td>Новичок</td><td>Новичок</td></tr></table>",
+      "<table>",
+      "<tr><th>Модель</th><th>Цена</th><th>Доступ</th></tr>",
+      '<tr><td data-note="a>b"><code>claude-opus-5-5</code><span class="badge"><span>тариф</span> не настроен</span></td><td>—</td><td>Легенда</td></tr>',
+      '<tr><td><span class="badge">NEW</span>glm-5.3</td><td>$0.5</td><td>Актив &amp; Профи</td></tr>',
+      '<tr><td>a&#x2F;b&amp;lt;</td><td>$1</td><td>Новичок</td></tr>',
+      "</table>",
+    ].join("")
+    const ranks = parseRanksHtml(html)
+    expect([...ranks]).toEqual([
+      ["claude-opus-5-5", ["t4"]],
+      ["glm-5.3", ["t2", "t3"]],
+      ["a/b&lt;", ["t1"]],
+    ])
+    expect(ranks.has("Новичок")).toBe(false)
+
+    // Незакрытые HTML5 td/tr и одиночное декодирование сущностей (без double-decode).
+    const unclosed = "<table><tr><th>Модель<th>Доступ<tr><td>glm-5.3<td>Актив<tr><td>deepseek-ai&#x2F;v4<td>Профи</table>"
+    expect([...parseRanksHtml(unclosed)]).toEqual([["glm-5.3", ["t2"]], ["deepseek-ai/v4", ["t3"]]])
+    // Случайная 2-колоночная таблица без заголовка «Модель» и без меток рангов не создаёт ложные отказы.
+    const stray = "<table><tr><td>glm-5.3</td><td>описание</td></tr></table>"
+    expect([...parseRanksHtml(stray)]).toEqual([])
+  })
+
   test("приоритет сайта берёт каталог, консервативный — пересечение", () => {
     const site = indexOf(new Map([["m", ["t2", "t3"]]]), new Map([["m", ["t1", "t2"]]]), "site")
     const conservative = indexOf(

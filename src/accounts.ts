@@ -46,51 +46,11 @@ export function readStore(value: unknown, priority: RankPriority = "site"): Acco
   }
 }
 
-export const DEFAULT_PROVIDER = "reformbossV2"
-
-/**
- * Читает `options.catalog`. Пока `accounts.enabled !== true`, возвращает один
- * неявный аккаунт — поведение плагина остаётся прежним.
- */
-export function readAccounts(options: unknown, fallbackProvider = DEFAULT_PROVIDER): readonly Account[] {
-  const catalog = field(options, "catalog")
-  const accounts = field(catalog, "accounts")
-  if (field(accounts, "enabled") !== true) return [implicit(fallbackProvider)]
-  const items = field(accounts, "items")
-  if (!Array.isArray(items)) return [implicit(fallbackProvider)]
-
-  const parsed: Account[] = []
-  const seen = new Set<string>()
-  for (const item of items) {
-    const account = parseAccount(item)
-    if (account === undefined || seen.has(account.id)) continue
-    seen.add(account.id)
-    parsed.push(account)
-  }
-  return parsed.length === 0 ? [implicit(fallbackProvider)] : parsed
-}
-
 /** Приоритет источников рангов из `options.catalog.priority`. */
 export function readPriority(options: unknown): RankPriority {
   return field(field(options, "catalog"), "priority") === "conservative"
     ? "conservative"
     : "site"
-}
-
-function parseAccount(raw: unknown): Account | undefined {
-  const providerID = text(field(raw, "providerID")) ?? text(field(raw, "id"))
-  if (providerID === undefined) return undefined
-  const rank = text(field(raw, "rank"))
-  return {
-    id: providerID,
-    label: text(field(raw, "label")) ?? providerID,
-    providerID,
-    rank: RANKS.find((known) => known === rank) ?? null,
-  }
-}
-
-function implicit(providerID: string): Account {
-  return { id: providerID, label: providerID, providerID, rank: null }
 }
 
 function field(source: unknown, key: string): unknown {

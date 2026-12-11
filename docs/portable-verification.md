@@ -44,10 +44,12 @@ plugins directory, with provider and CLI configuration hashes unchanged.
 
 ## Observed checks
 
-- Linux, Bun 1.4.4: `bun test` — **251 pass, 9 skip, 0 fail**, 851 assertions,
-  17 files. The lower test count versus the previous 254-pass snapshot reflects
-  removal of four obsolete Python helper tests and addition of an explicit-path
-  regression, not newly skipped regressions.
+- Linux, Bun 1.4.4: `bun test` — **263 pass, 9 skip, 0 fail**, 946 assertions,
+  16 files (98.38% line coverage; removed dead `summarize()`/`readAccounts()`
+  and added audit regression coverage across parser, policy, loader timeout,
+  outage/mass-removal, schema `$ref`/regex limits, metadata vendor priority,
+  indentation preservation, `OPENCODE_CONFIG`, catalog UX, lockfile metadata
+  and release verification).
 - `bun run typecheck`, `git diff --check`, `bun run build`,
   `bun run verify:release` — passed.
 - `bun run smoke:bundle` — passed in an isolated `bun test` child using official Bun module
@@ -62,11 +64,16 @@ plugins directory, with provider and CLI configuration hashes unchanged.
   compiled and validated a synthetic V2 config. Public catalog contained 95
   entries with no warnings; add-only `t1` plan added 6 models, preserved the
   fixture entry, removed none; resulting config validated. **Zero config writes.**
-- `bun audit --audit-level=high --json`: no high/critical advisory; two
-  **moderate** advisory families (`glob`, `minimatch`) in the installed SDK/dev
-  dependency graph. These packages are not included in the distributed bundle.
-  The host SDK is external and supplied by OpenCode; this does not certify the
-  host's own dependency graph. No unsupported transitive-major overrides added.
+- `bun audit --audit-level=high`: **currently fails CI** with **26 advisories
+  (1 critical, 25 high)** in transitive host-SDK / devDependency packages
+  (`cross-spawn@7.0.6`: 1 critical + 2 high; `tar@7.5.22`: 22 high; `ws@8.22.2`:
+  1 high) pulled by `@opencode/plugin@2.2.5` and `@opentui/solid@0.8.2`, plus
+  moderate advisories (`glob`, `minimatch`). None of these packages are bundled
+  into the distributed `tui.js` (verified by `verify:release` static import scan).
+  The CI audit gate is **not** weakened or bypassed; `@opencode/plugin@2.5.1`
+  was published on 2026-12-09 (< 7 days old) and bumps the pinned host SDK minor,
+  so updating dependencies requires an explicit release decision once aged and
+  compatibility-verified.
 
 ## Artifact evidence
 

@@ -35,4 +35,18 @@ describe("public supporting documents", () => {
     await expect(oversized.load("schema")).rejects.toThrow("большой")
     await expect(malformed.load("metadata", AbortSignal.abort())).rejects.toThrow()
   })
+
+  test("internal timeout throws timeout error distinct from user AbortError", async () => {
+    const origSetTimeout = globalThis.setTimeout
+    // Ускоряем 20с таймер для детерминированной проверки без ожидания.
+    globalThis.setTimeout = ((fn: () => void) => origSetTimeout(fn, 10)) as typeof setTimeout
+    try {
+      const slow = createPublicData(async (_url, init) => await new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })
+      }))
+      await expect(slow.load("schema")).rejects.toThrow("Таймаут загрузки")
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+    }
+  })
 })

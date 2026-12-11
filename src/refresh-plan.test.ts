@@ -181,6 +181,36 @@ describe("buildRefreshPlan conservative removal", () => {
     expect(() => buildRefreshPlan({ ...base, allowUnlistedRemoval: true })).toThrow("Empty refresh")
     expect(buildRefreshPlan({ ...base, mode: "add" }).plan.remove).toEqual([])
   })
+
+  test("overall=outage disables automatic removals while keeping alwaysDrop; mass removal guard blocks >50% (>=3)", () => {
+    const rows = [
+      row("qwen3.8-flash"),
+      ...["m1", "m2", "m3", "m4"].map((id) => row(id, { state: "down", uptime24h: 0, bars: "d".repeat(24) })),
+    ]
+    const existing = Object.fromEntries(["qwen3.8-flash", "m1", "m2", "m3", "m4"].map((id) => [id, { name: id }]))
+    const outageInput = input(rows, {
+      existing,
+      policy: { ...DEFAULT_POLICY, alwaysDrop: ["m4"] },
+    })
+    const outageRes = buildRefreshPlan({
+      ...outageInput,
+      catalog: { ...outageInput.catalog, overall: "outage" },
+    })
+    expect(outageRes.plan.removed).toEqual({ failed: [], unlisted: [], forced: ["m4"] })
+    expect(outageRes.plan.keptUncertain).toEqual(["m1", "m2", "m3"])
+    expect(outageRes.warnings.join(" ")).toContain("overall=outage")
+
+    // При обычном overall="up" массовое автоудаление 4 из 5 (>50% и >=3) блокируется без allowMassRemoval.
+    expect(() => buildRefreshPlan(input(rows, { existing }))).toThrow("Mass automatic removal")
+    expect(buildRefreshPlan(input(rows, { existing, allowMassRemoval: true })).plan.remove).toEqual(["m1", "m2", "m3", "m4"])
+
+    // В режиме add рабочая up-модель вне политики/ранга не попадает в keptUncertain.
+    const addRes = buildRefreshPlan(input([row("qwen3.7-max"), row("qwen4-max", { ranks: ["t1"] })], {
+      existing: { "qwen3.7-max": {}, "qwen4-max": {} },
+      mode: "add",
+    }))
+    expect(addRes.plan.keptUncertain).toEqual([])
+  })
 })
 
 describe("buildRefreshPlan boundaries and metadata", () => {

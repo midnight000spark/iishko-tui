@@ -84,6 +84,22 @@ describe("schema validation", () => {
     expect(() => validate(42)).toThrow()
     expect(() => createSchemaValidator(root, { ...model, $id: "https://evil.example/schema" })).toThrow()
     expect(() => createSchemaValidator(root, { ...model, $ref: "https://evil.example/schema" })).toThrow()
+    // Голая ссылка на MODEL_SCHEMA_ID (без #) и самоссылка внутри modelSchema допустимы.
+    const bareRoot = { $ref: "https://models.dev/model-schema.json" }
+    const selfModel = {
+      $id: "https://models.dev/model-schema.json",
+      type: "object",
+      properties: { inner: { $ref: "https://models.dev/model-schema.json#/$defs/Name" } },
+      $defs: { Name: { type: "string" } },
+    }
+    const bareValidate = createSchemaValidator(bareRoot, selfModel)
+    expect(() => bareValidate({ inner: "ok" })).not.toThrow()
+    expect(() => bareValidate({ inner: 123 })).toThrow()
+  })
+
+  test("rejects excessively long regex patterns in remote schemas", () => {
+    expect(() => createSchemaValidator({ type: "string", pattern: "a".repeat(513) })).toThrow("Запись запрещена")
+    expect(() => createSchemaValidator({ type: "object", patternProperties: { ["^" + "a".repeat(513)]: { type: "string" } } })).toThrow("Запись запрещена")
   })
 
   test("bounds schema and value complexity and rejects executable accessors", () => {

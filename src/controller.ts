@@ -4,6 +4,7 @@ import { catalogAccounts, readStore, type AccountStore } from "./accounts.js"
 import { showCatalog, type CatalogDeps, type CatalogUi, type SelectInput } from "./catalog.js"
 import { isRecord, modelEntries, parseConfig, replaceModels } from "./config-document.js"
 import type { DiscoveryOptions, LocalAccount } from "./discovery.js"
+import { atStage, failureMessage } from "./failure.js"
 import type { Loader } from "./loader.js"
 import type { PublicData } from "./public-data.js"
 import { buildRefreshPlan, type RefreshMode } from "./refresh-plan.js"
@@ -50,7 +51,6 @@ type Choice = "refresh" | "catalog" | "help"
 
 const HELP = "Этот инструмент работает только с ЛОКАЛЬНЫМ конфигом на машине, где запущен TUI, не с подключённым удалённым сервером. Аккаунты и отметки моделей берутся из локальных файлов. Ключи не читаются; платных API-запросов и проб нет. Используются публичные данные сайта, models.dev и официальная схема. Старые Python-команды pull/probe/plan/apply намеренно заменены встроенным обновлением: выбор → предпросмотр → подтверждение → бэкап. Меняется только models выбранного провайдера в указанном файле; унаследованные/встроенные модели вне этого файла не удаляются."
 const LOCAL_CONFIG_HELP = "Проверьте глобальный opencode.json/jsonc: providers.<id>.settings.baseURL должен явно указывать на https://api.reformboss.com/v1 (или https://reformboss.com/v1), а models — быть задан в том же файле. Один провайдер не должен повторяться в нескольких конфигурациях; уберите конфликтующие project/inline-настройки. Для другого локального файла задайте абсолютный configPath в настройках плагина."
-const FAILURE = `Операция не завершена. ${LOCAL_CONFIG_HELP} Проверьте права доступа, публичные данные и схему; создайте новый предпросмотр. При изменении файла или занятой блокировке запись запрещена. Если запись уже началась, проверьте файл и бэкап перед повтором. Содержимое конфига и текст системных ошибок не выводятся.`
 
 export function compatibility(version: string, channel = ""): "supported" | "old" | "unknown" {
   if (/canary|nightly|dev|preview/i.test(channel)) return "unknown"
@@ -68,10 +68,10 @@ export function createController(deps: ControllerDeps): Controller {
   let active: Operation | undefined
   const now = deps.now ?? Date.now
   const state = () => readStore(deps.state())
-  const save = (op: Operation, next: AccountStore) => wait(op, () => deps.save(next, op.abort.signal))
-  const discover = (op: Operation) => wait(op, () => deps.discover({
+  const save = (op: Operation, next: AccountStore) => atStage("settings", () => wait(op, () => deps.save(next, op.abort.signal)))
+  const discover = (op: Operation) => atStage("config", () => wait(op, () => deps.discover({
     ...(deps.configPath === undefined ? {} : { configPath: deps.configPath }), signal: op.abort.signal,
-  }))
+  })))
 
   async function accounts(op: Operation): Promise<readonly LocalAccount[]> {
     const found = await discover(op)
@@ -85,7 +85,7 @@ export function createController(deps: ControllerDeps): Controller {
     const initial = state()
     const first = local.find((entry) => entry.providerID === initial.activeAccount) ?? local[0]!
     await wait(op, () => (deps.catalog ?? showCatalog)({
-      ui: op.ui, loader: deps.loader, accounts: catalogAccounts(local),
+      ui: op.ui, loader: { load: (options) => atStage("catalog", () => deps.loader.load(options)) }, accounts: catalogAccounts(local),
       initialAccount: first.providerID, ranks: initial.ranks, priority: initial.priority,
       configured: (account) => Object.keys(local.find((entry) => entry.providerID === account.providerID)?.models ?? {}),
       saveRank: (id, rank) => save(op, { ...state(), ranks: { ...state().ranks, [id]: rank } }),
@@ -121,45 +121,55 @@ export function createController(deps: ControllerDeps): Controller {
 
   async function preview(op: Operation, local: readonly LocalAccount[], account: LocalAccount,
     rank: Rank, mode: RefreshMode): Promise<void> {
-    const before = await wait(op, () => deps.read(account.path, op.abort.signal))
-    assertEndpoint(before, account.providerID)
-    const existing = modelEntries(before, account.providerID)
+    const { before, existing } = await atStage("config", async () => {
+      const before = await wait(op, () => deps.read(account.path, op.abort.signal))
+      assertEndpoint(before, account.providerID)
+      return { before, existing: modelEntries(before, account.providerID) }
+    })
     op.ui.toast({ message: "Загружаю публичные данные и проверяю локальный конфиг…", variant: "info" })
     const priority = state().priority
     const [load, metadata, schema, modelSchema] = await wait(op, () => Promise.all([
-      deps.loader.load({ force: true, configured: Object.keys(existing), priority, signal: op.abort.signal }),
+      atStage("catalog", async () => {
+        const load = await deps.loader.load({ force: true, configured: Object.keys(existing), priority, signal: op.abort.signal })
+        if (load.stale === true) throw new Error("stale public status refused")
+        return load
+      }),
       deps.documents.load("metadata", op.abort.signal).then((value) => ({ value, failed: false }), () => ({ value: undefined, failed: true })),
-      deps.documents.load("schema", op.abort.signal),
-      deps.documents.load("modelSchema", op.abort.signal),
+      atStage("schema", () => deps.documents.load("schema", op.abort.signal)),
+      atStage("schema", () => deps.documents.load("modelSchema", op.abort.signal)),
     ]))
-    if (load.stale === true) throw new Error("stale public status refused")
-    const built = (deps.build ?? buildRefreshPlan)({
+    const built = await atStage("plan", () => (deps.build ?? buildRefreshPlan)({
       catalog: load.catalog, existing, providerID: account.providerID, rank, mode, priority,
       // The public source does not guarantee authoritative listing completeness.
       metadata: metadata.value, now: now(), allowUnlistedRemoval: false,
+    }))
+    const after = await atStage("plan", () => replaceModels(before, account.providerID, built.models))
+    const validate = await atStage("schema", () => {
+      const validate = (deps.validator ?? createSchemaValidator)(schema, modelSchema)
+      validate(parseConfig(after).value)
+      return validate
     })
-    const after = replaceModels(before, account.providerID, built.models)
-    const validate = (deps.validator ?? createSchemaValidator)(schema, modelSchema)
-    validate(parseConfig(after).value)
     const warnings = [...load.warnings, ...built.warnings,
       ...(metadata.failed ? ["Метаданные models.dev недоступны: недостающие поля не выдумываются."] : [])]
     const summary = summaryFor(account, built, warnings)
-    const prepared = (deps.prepare ?? prepareUpdate)({ path: account.path, providerID: account.providerID,
-      before, after, summary, createdAt: now() })
+    const prepared = await atStage("plan", () => (deps.prepare ?? prepareUpdate)({ path: account.path, providerID: account.providerID,
+      before, after, summary, createdAt: now() }))
     if (!await inspect(op, built, warnings, prepared.summary)) return
     const allowed = await op.ui.confirm({ title: "Записать именно этот локальный предпросмотр?", message: prepared.summary,
       label: { confirm: "Записать с бэкапом", cancel: "Отмена" } })
     if (allowed !== true) return
     // Re-resolve ALL local owners: an added override must not silently change routing.
-    const current = await discover(op)
-    if (owners(current) !== owners(local) || !current.some((entry) => entry.providerID === account.providerID && entry.path === account.path)) {
-      throw new Error("local owner changed")
-    }
+    await atStage("config", async () => {
+      const current = await discover(op)
+      if (owners(current) !== owners(local) || !current.some((entry) => entry.providerID === account.providerID && entry.path === account.path)) {
+        throw new Error("local owner changed")
+      }
+    })
     op.ui.toast({ message: "Повторная проверка и безопасная запись…", variant: "info" })
-    const result = await wait(op, () => (deps.apply ?? applyUpdate)(prepared, prepared.identity, {
+    const result = await atStage("write", () => wait(op, () => (deps.apply ?? applyUpdate)(prepared, prepared.identity, {
       signal: op.abort.signal, now,
       validate: (text) => { check(op); assertEndpoint(text, account.providerID); validate(parseConfig(text).value); check(op) },
-    }))
+    })))
     await op.ui.alert({ title: "Локальный конфиг обновлён", message: `Провайдер: ${display(account.providerID)}\nФайл: ${display(account.path)}\nБэкап: ${display(result.backupPath)}\n${result.warning ? `${display(result.warning)}\n` : ""}OpenCode подхватывает изменения автоматически; при необходимости /reload. Удалённый сервер не изменялся.` })
   }
 
@@ -191,9 +201,9 @@ export function createController(deps: ControllerDeps): Controller {
       })
       check(op)
       if (selected === "refresh" || selected === "catalog" || selected === "help") await dispatch(op, selected)
-    } catch {
+    } catch (error) {
       // Never print arbitrary parser/network/filesystem errors: they can contain config secrets.
-      if (!op.abort.signal.aborted && !disposed) op.ui.toast({ message: FAILURE, variant: "error", duration: 12000 })
+      if (!op.abort.signal.aborted && !disposed) op.ui.toast({ message: failureMessage(error), variant: "error", duration: 12000 })
     } finally {
       abort.abort()
       if (active === op) active = undefined

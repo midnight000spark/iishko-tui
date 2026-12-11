@@ -30,11 +30,15 @@ export interface RefreshInput {
   readonly now?: number
   /** Explicit opt-in only, after the controller has obtained complete fresh status. */
   readonly allowUnlistedRemoval?: boolean
+  /** Explicit opt-in to allow automatic removal of >=3 and >50% of configured models. */
+  readonly allowMassRemoval?: boolean
 }
 
 const MAX_MODELS = 10_000
 const MAX_AGE_MS = 60 * 60_000
 const MAX_FUTURE_MS = 5 * 60_000
+const MIN_MASS_REMOVAL_GUARD = 3
+const MAX_MASS_REMOVAL_RATIO = 0.5
 const STATES = [...SITE_STATES, "unmeasured", "unlisted"] as const
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -114,11 +118,12 @@ function removable(row: CatalogModel): boolean {
 }
 
 function removal(
-  id: string, row: CatalogModel | undefined, input: RefreshInput, policy: CandidatePolicy,
+  id: string, row: CatalogModel | undefined, input: RefreshInput, policy: CandidatePolicy, outage: boolean,
 ): keyof RemovedGroups | undefined {
   if (input.mode === "add" || protectedEntry(id, input.existing[id])) return undefined
   if (policy.alwaysDrop?.includes(id)) return "forced"
   if (policy.alwaysKeep?.includes(id)) return undefined
+  if (outage) return undefined
   if (!row || row.state === "unlisted") return input.allowUnlistedRemoval === true ? "unlisted" : undefined
   return removable(row) ? "failed" : undefined
 }
@@ -141,6 +146,7 @@ export function buildRefreshPlan(input: RefreshInput): {
       throw new Error("New alwaysKeep model lacks public status evidence")
     }
   }
+  const outage = typeof input.catalog.overall === "string" && input.catalog.overall.trim().toLowerCase() === "outage"
   const available = input.catalog.models.filter((row) => row.kind === "chat" && row.state === "up"
     && candidate(row.id, policy))
   const eligible = new Set(available.filter((row) => row.rankSource !== "unknown"
@@ -150,19 +156,29 @@ export function buildRefreshPlan(input: RefreshInput): {
   const removed = { failed: [] as string[], unlisted: [] as string[], forced: [] as string[] }
   const keptUncertain: string[] = []
   const warnings: string[] = []
-  const kept = Object.keys(input.existing).filter((id) => {
+  const existingKeys = Object.keys(input.existing)
+  const kept = existingKeys.filter((id) => {
     const row = byID.get(id)
-    const reason = removal(id, row, input, policy)
+    const reason = removal(id, row, input, policy, outage)
     if (reason) {
       removed[reason].push(id)
       return false
     }
     if (protectedEntry(id, input.existing[id])) warnings.push(`${id}: disabled, alias, or custom entry preserved unchanged`)
-    if (protectedEntry(id, input.existing[id]) || (input.mode === "add" ? !eligible.has(id) : row?.state !== "up")) {
+    if (protectedEntry(id, input.existing[id]) || row?.state !== "up") {
       keptUncertain.push(id)
     }
     return true
   })
+  if (outage && input.mode === "full" && keptUncertain.length > 0) {
+    warnings.push("На сайте зафиксирован сбой (overall=outage): автоматические удаления отключены.")
+  }
+  const autoRemovedCount = removed.failed.length + removed.unlisted.length
+  if (input.allowMassRemoval !== true && existingKeys.length > 0
+    && autoRemovedCount >= MIN_MASS_REMOVAL_GUARD
+    && autoRemovedCount / existingKeys.length > MAX_MASS_REMOVAL_RATIO) {
+    throw new Error("Mass automatic removal refused")
+  }
   const add = [...eligible].filter((id) => !Object.hasOwn(input.existing, id)).sort()
   const models = [...kept, ...add].sort()
   if (models.length === 0) throw new Error("Empty refresh plan refused")

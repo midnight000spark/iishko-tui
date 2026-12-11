@@ -39,6 +39,7 @@ export interface FetchInit {
   readonly headers: Readonly<Record<string, string>>
   readonly credentials: "omit"
   readonly cache: "no-store"
+  readonly redirect: "error"
   readonly signal?: AbortSignal
 }
 
@@ -187,7 +188,8 @@ async function request(
 ): Promise<string> {
   checkAbort(signal)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
   const forward = () => controller.abort()
   if (signal?.aborted === true) controller.abort()
   else signal?.addEventListener("abort", forward, { once: true })
@@ -198,6 +200,7 @@ async function request(
       headers: { accept },
       credentials: "omit",
       cache: "no-store",
+      redirect: "error",
       signal: controller.signal,
     })
     checkAbort(controller.signal)
@@ -207,6 +210,7 @@ async function request(
     return text
   } catch (error) {
     checkAbort(signal)
+    if (timedOut) throw new SiteError("network", "таймаут запроса")
     if (isAbort(error)) throw error
     if (error instanceof SiteError) throw error
     throw new SiteError("network", networkMessage(error))
@@ -292,7 +296,6 @@ function toSiteError(reason: unknown): Error {
 }
 
 function networkMessage(error: unknown): string {
-  if (error instanceof Error && error.name === "AbortError") return "таймаут запроса"
   return error instanceof Error ? error.message : String(error)
 }
 

@@ -111,15 +111,30 @@ function unrelated(value: Record<string, unknown>, providerID: string): unknown 
   return { ...value, providers: { ...providers, [providerID]: { ...provider, models: null } } }
 }
 
+function formatReplacement(text: string, offset: number, models: Record<string, unknown>): string {
+  if (!/\r?\n/.test(text)) return JSON.stringify(models)
+  const eol = text.includes("\r\n") ? "\r\n" : "\n"
+  const lineStart = text.lastIndexOf("\n", offset - 1) + 1
+  const linePrefix = text.slice(lineStart, offset)
+  const baseIndent = /^[ \t]*/.exec(linePrefix)?.[0] ?? ""
+  const firstIndent = /\r?\n([ \t]+)\S/.exec(text)?.[1]
+  const step: string | number = firstIndent === undefined
+    ? 2
+    : firstIndent.startsWith("\t")
+      ? "\t"
+      : Math.min(8, Math.max(1, firstIndent.length))
+  return JSON.stringify(models, null, step).replace(/\n/g, `${eol}${baseIndent}`)
+}
+
 /** Only the existing models value span is replaced; no surrounding byte is reformatted. */
 export function replaceModels(text: string, providerID: string, models: Record<string, unknown>): string {
   const document = parseConfig(text)
   entries(document, providerID)
   if (!isRecord(models) || Object.keys(models).length > MAX_MODELS) throw new Error("Invalid models object")
   jsonValue(models)
-  const replacement = JSON.stringify(models, null, 2).replace(/\n/g, text.includes("\r\n") ? "\r\n" : "\n")
   const node = findNodeAtLocation(document.tree, ["providers", providerID, "models"])
   if (!node || node.type !== "object") throw new Error("Existing models span required")
+  const replacement = formatReplacement(text, node.offset, models)
   const after = text.slice(0, node.offset) + replacement + text.slice(node.offset + node.length)
   const checked = parseConfig(after)
   if (!isDeepStrictEqual(unrelated(document.value, providerID), unrelated(checked.value, providerID))) {

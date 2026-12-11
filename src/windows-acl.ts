@@ -116,6 +116,7 @@ export function createAclRunner(dependencies: { spawn?: typeof spawn; timeoutMs?
       }
       const cancel = (): void => { cancelled = true; stop() }
       const timer = setTimeout(stop, dependencies.timeoutMs ?? 15_000)
+      timer.unref?.()
       const cleanup = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", cancel) }
       const failure = (): Error => {
         const error = new Error(cancelled ? "Обновление отменено." : FAILURE)
@@ -164,7 +165,15 @@ export function createFileSecurityFactory(dependencies: {
       if (!root || !win32.isAbsolute(root) || root.includes("\0") || !win32.isAbsolute(sourcePath)) throw new Error("path")
       const executable = win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
       const args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(SCRIPT, "utf16le").toString("base64")]
-      const env = { SystemRoot: root, WINDIR: root, PSModulePath: win32.join(root, "System32", "WindowsPowerShell", "v1.0", "Modules") }
+      const env: Record<string, string> = {
+        SystemRoot: root,
+        WINDIR: root,
+        PSModulePath: win32.join(root, "System32", "WindowsPowerShell", "v1.0", "Modules"),
+      }
+      for (const key of ["SystemDrive", "TEMP", "TMP", "COMSPEC"] as const) {
+        const value = process.env[key]
+        if (typeof value === "string" && value !== "") env[key] = value
+      }
       const invoke = async (data: Record<string, unknown>, nextSignal?: AbortSignal): Promise<string> => {
         abort(nextSignal)
         try {

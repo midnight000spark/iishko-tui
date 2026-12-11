@@ -16,38 +16,75 @@ const expected = [
 // Official Bun module mocks; confined to this disposable child, never shared with bun test.
 const helper = `
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { mock, test } from "bun:test";
 test("actual release registration and cancellation without external effects", async () => {
 let definition;
 let layer;
-const calls = { select: 0, unexpected: 0, store: 0 };
+const calls = { select: 0, unexpected: 0, store: 0, saves: 0 };
+let phase = "cancel";
+let choices = [];
+const toasts = [];
 const forbidden = () => { calls.unexpected++; throw new Error("unexpected external effect"); };
 globalThis.fetch = forbidden;
 mock.module("${HOST}", () => ({ Plugin: { define(value) { definition = value; return value; } } }));
-const filesystem = Object.fromEntries(["lstat", "open", "readFile", "realpath", "rename", "stat", "unlink"].map(name => [name, forbidden]));
+const filesystem = Object.fromEntries(["lstat", "open", "readFile", "readdir", "realpath", "rename", "stat", "unlink"].map(name => [name, forbidden]));
+const config = join(process.env.XDG_CONFIG_HOME, "opencode", "opencode.json");
+const document = JSON.stringify({ providers: { alpha: { settings: { baseURL: "https://api.reformboss.com/v1" }, models: {} } } });
+const missing = () => { throw Object.assign(new Error("missing fixture"), { code: "ENOENT" }); };
+filesystem.stat = async (path) => {
+  if (phase === "cancel") return forbidden();
+  if (path !== config) return missing();
+  return { isFile: () => true, size: document.length };
+};
+filesystem.lstat = async (path) => {
+  if (phase === "cancel" || path !== config) return forbidden();
+  return { isFile: () => true, isSymbolicLink: () => false, nlink: 1 };
+};
+filesystem.realpath = async (path) => {
+  if (phase === "cancel" || path !== config) return forbidden();
+  return config;
+};
+filesystem.readFile = async (path) => {
+  if (phase === "cancel" || path !== config) return forbidden();
+  return document;
+};
 mock.module("node:fs/promises", () => filesystem);
 mock.module("fs/promises", () => filesystem);
 const fsGuard = await import("fs/promises");
-assert.equal(fsGuard.stat, forbidden, "filesystem guard must actually replace the builtin");
+assert.equal(fsGuard.stat, filesystem.stat, "filesystem guard must actually replace the builtin");
 const loaded = await import(pathToFileURL(process.env.IISHKO_SMOKE_BUNDLE).href);
 assert.ok(definition, "Plugin.define not called");
 assert.equal(loaded.default, definition);
 assert.equal(definition.id, "iishko-tui");
 const initial = { ranks: {}, priority: "site" };
+const stored = structuredClone(initial);
 const cleanup = await definition.setup({
   options: {}, app: { version: "2.2.5", channel: "stable" },
   storage: { store(key, options) {
     calls.store++;
     assert.equal(key, "iishko-tui");
     assert.deepEqual(options.initial, initial);
-    return [structuredClone(initial), forbidden];
+    return [stored, async (mutation) => {
+      if (phase === "cancel") return forbidden();
+      if (phase === "storage-error") throw new Error("private storage diagnostic");
+      const draft = JSON.parse(JSON.stringify(stored));
+      mutation(draft);
+      Object.assign(stored, JSON.parse(JSON.stringify(draft)));
+      calls.saves++;
+    }];
   } },
   keymap: { layer(factory) { assert.equal(layer, undefined); layer = factory; } },
   ui: {
     dialog: { set: forbidden, clear: forbidden, alert: forbidden, confirm: forbidden,
-      async select(input) { calls.select++; assert.match(input.title, /ИИШКО/); return undefined; } },
-    toast: { show: forbidden },
+      async select(input) {
+        calls.select++;
+        if (phase === "cancel") { assert.match(input.title, /ИИШКО/); return undefined; }
+        if (input.title === "Локальное обновление · режим") assert.equal(stored.ranks.alpha, "t3");
+        return choices.shift();
+      } },
+    toast: { show(input) { if (phase !== "storage-error") return forbidden(); toasts.push(input); } },
   },
 });
 assert.equal(typeof cleanup, "function");
@@ -60,11 +97,26 @@ assert.deepEqual(value.bindings, ${JSON.stringify(expected.map((command) => comm
 await value.commands[0].run();
 assert.equal(calls.select, 1);
 assert.equal(calls.unexpected, 0);
+phase = "rank";
+choices = ["t3", undefined];
+await value.commands[1].run();
+assert.equal(calls.select, 3, "rank save must reach the mode dialog");
+assert.equal(calls.saves, 1);
+assert.deepEqual(stored, { ranks: { alpha: "t3" }, priority: "site", activeAccount: "alpha" });
+phase = "storage-error";
+choices = ["t2"];
+await value.commands[1].run();
+assert.equal(calls.select, 4, "failed storage must not open the mode dialog");
+assert.equal(calls.saves, 1);
+assert.equal(toasts.length, 1);
+assert.match(toasts[0].message, /внутреннем хранилище OpenCode/);
+assert.ok(!toasts[0].message.includes("private storage diagnostic"));
+assert.equal(calls.unexpected, 0);
 cleanup();
 const before = JSON.stringify(calls);
 for (const command of value.commands) await command.run();
 assert.equal(JSON.stringify(calls), before, "disposed commands must be inert");
-console.log("${MARKER}: 3 commands, cancelled menu, cleanup, no late effects or unbundled dependencies");
+console.log("${MARKER}: 3 commands, rank persistence, safe storage failure, cleanup, no network or config writes");
 });
 `
 

@@ -4,6 +4,7 @@
  */
 
 import type { Account } from "./accounts.js"
+import { isStageFailure } from "./failure.js"
 import { detailFor, optionFor, titleFor } from "./format.js"
 import type { CatalogLoad, Loader } from "./loader.js"
 import { SiteError } from "./parse.js"
@@ -100,6 +101,7 @@ export async function showCatalog(deps: CatalogDeps): Promise<void> {
     await browse({ ...deps, ui })
   } catch (error) {
     if (cancelled(deps.signal, error)) return
+    if (isStageFailure(error)) throw error
     try {
       await ui.alert({ title: "Каталог сайта недоступен", message: explain(error) })
     } catch (alertError) {
@@ -138,15 +140,31 @@ async function browse(deps: CatalogDeps): Promise<void> {
         title: "Ничего не найдено",
         message: "Под текущие фильтры не подошла ни одна модель. Откройте фильтры и ослабьте условия.",
       })
-      const next = await editFilters(deps.ui, screen, load.catalog)
-      if (next.priority !== screen.priority) {
-        const loaded = await reload(deps, next)
-        await wait(deps.signal, () => deps.savePriority(next.priority))
-        load = loaded
-        warned = false
+      for (;;) {
+        const next = await editFilters(deps.ui, screen, load.catalog)
+        if (next.priority !== screen.priority) {
+          const loaded = await reload(deps, next)
+          await wait(deps.signal, () => deps.savePriority(next.priority))
+          load = loaded
+          warned = false
+        }
+        screen = next
+        if (filterCatalog(load.catalog.models, screen.filters).length > 0) break
+        const action = await deps.ui.select<"filters" | "reset" | "close">({
+          title: "Ничего не найдено · действие",
+          options: [
+            { title: "Изменить фильтры", value: "filters" },
+            { title: "Сбросить фильтры", value: "reset" },
+            { title: "Закрыть каталог", value: "close" },
+          ],
+        })
+        if (action === "reset") {
+          screen = { ...screen, filters: { ...DEFAULT_FILTERS } }
+          if (filterCatalog(load.catalog.models, screen.filters).length > 0) break
+          continue
+        }
+        if (action !== "filters") return
       }
-      screen = next
-      if (filterCatalog(load.catalog.models, screen.filters).length === 0) return
       continue
     }
 
@@ -200,7 +218,7 @@ async function browse(deps: CatalogDeps): Promise<void> {
       continue
     }
     if (wanted === "account") {
-      const picked = await pickAccount(deps.ui, deps.accounts, screen.accountID)
+      const picked = await pickAccount(deps.ui, deps.accounts, screen.accountID, ranks)
       const account = deps.accounts.find((entry) => entry.id === picked)
       if (account !== undefined && account.id !== screen.accountID) {
         const next: Screen = {
@@ -406,15 +424,19 @@ async function pickAccount(
   ui: CatalogUi,
   accounts: readonly Account[],
   current: string,
+  ranks: CatalogDeps["ranks"],
 ): Promise<string | undefined> {
   return ui.select<string>({
     title: "Аккаунт ИИШКО",
     current,
-    options: accounts.map((account) => ({
-      title: account.label,
-      value: account.id,
-      description: account.rank === null ? "ранг не задан" : RANK_LABELS[account.rank],
-    })),
+    options: accounts.map((account) => {
+      const effective = storedRank(ranks, account)
+      return {
+        title: account.label,
+        value: account.id,
+        description: effective === "any" ? "ранг не задан" : RANK_LABELS[effective],
+      }
+    }),
   })
 }
 

@@ -51,9 +51,24 @@ describe("candidate", () => {
 
   test("version tuples compare numerically and floors are configurable", () => {
     expect(candidate("qwen3.10-30B")).toBe(true)
+    expect(candidate("qwen3-10-max")).toBe(true)
     expect(candidate("qwen4-max")).toBe(true)
     expect(candidate("qwen3.8-max", { ...DEFAULT_POLICY, floorVersions: { qwen: [4, 0] } })).toBe(false)
     expect(candidate("qwen4-max", { ...DEFAULT_POLICY, alwaysKeep: undefined, alwaysDrop: undefined })).toBe(true)
+  })
+
+  test("rejects sizes, dates, context suffixes and megaparameters as version or small models", () => {
+    for (const id of [
+      "qwen3-32b", "qwen3-235b", "qwen3-30b-a3b", "qwen3-0428",
+      "glm-5-32b", "glm-5-0414", "deepseek-v4-0324", "kimi-k2-0905",
+      "qwen3-16k", "qwen3.8-600m", "qwen3.8-86m",
+    ]) {
+      expect(candidate(id)).toBe(false)
+    }
+    expect(candidate("minimax-m3.1-flash")).toBe(true)
+    expect(candidate("minimax-m3")).toBe(true)
+    expect(candidate("qwen3.8-1m")).toBe(true)
+    expect(candidate("gpt-6-1m", { ...DEFAULT_POLICY, otherAllowlist: [...DEFAULT_POLICY.otherAllowlist, "gpt-6-1m"] })).toBe(true)
   })
 })
 

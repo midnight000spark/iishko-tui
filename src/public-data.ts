@@ -20,9 +20,10 @@ export function createPublicData(http: PublicFetch = fetch, now: () => number = 
       const cached = cache.get(kind)
       if (cached && now() >= cached.at && now() - cached.at < source.ttl) return cached.value
       const controller = new AbortController()
+      let timedOut = false
       const abort = () => controller.abort()
       signal?.addEventListener("abort", abort, { once: true })
-      const timer = setTimeout(abort, 20_000)
+      const timer = setTimeout(() => { timedOut = true; controller.abort() }, 20_000)
       try {
         signal?.throwIfAborted()
         const response = await http(source.url, {
@@ -37,6 +38,10 @@ export function createPublicData(http: PublicFetch = fetch, now: () => number = 
         try { value = JSON.parse(text) } catch { throw new Error("Публичный документ содержит некорректный JSON.") }
         cache.set(kind, { at: now(), value })
         return value
+      } catch (error) {
+        signal?.throwIfAborted()
+        if (timedOut) throw new Error("Таймаут загрузки публичного документа.")
+        throw error
       } finally {
         clearTimeout(timer)
         signal?.removeEventListener("abort", abort)

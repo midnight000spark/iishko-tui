@@ -28,7 +28,13 @@ function Assert-PlainPath([string]$Path) {
     }
 }
 
-function Assert-Names($Actual, $Expected) {
+function Assert-FileNames($Actual, $Expected) {
+    if ((@($Actual | Sort-Object) -join '|') -ine (@($Expected | Sort-Object) -join '|')) {
+        throw 'Unexpected files or missing files. Extract a fresh trusted release ZIP.'
+    }
+}
+
+function Assert-JsonKeys($Actual, $Expected) {
     if ((@($Actual | Sort-Object) -join '|') -cne (@($Expected | Sort-Object) -join '|')) {
         throw 'Unexpected files or missing files. Extract a fresh trusted release ZIP.'
     }
@@ -38,7 +44,7 @@ function Assert-Plugin([string]$Directory, [string]$Version) {
     Assert-PlainPath $Directory
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { throw 'Plugin folder is missing.' }
     $items = @(Get-ChildItem -LiteralPath $Directory -Force)
-    Assert-Names @($items | ForEach-Object { $_.Name }) $PluginNames
+    Assert-FileNames @($items | ForEach-Object { $_.Name }) $PluginNames
     foreach ($item in $items) {
         Assert-PlainPath $item.FullName
         if ($item.PSIsContainer -or $item.Length -gt 33554432) { throw 'Invalid plugin payload.' }
@@ -48,7 +54,7 @@ function Assert-Plugin([string]$Directory, [string]$Version) {
         throw 'Unsupported release identity.'
     }
     if ($Version -and $manifest.version -cne $Version) { throw 'Installer and release versions differ.' }
-    Assert-Names @($manifest.files.PSObject.Properties | ForEach-Object { $_.Name }) $PayloadNames
+    Assert-JsonKeys @($manifest.files.PSObject.Properties | ForEach-Object { $_.Name }) $PayloadNames
     foreach ($name in $PayloadNames) {
         $expected = $manifest.files.PSObject.Properties[$name].Value
         if ($expected -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid SHA-256 manifest.' }
@@ -56,8 +62,8 @@ function Assert-Plugin([string]$Directory, [string]$Version) {
         if ($actual -cne $expected) { throw "Checksum mismatch: $name. Extract a fresh trusted ZIP." }
     }
     $package = Get-Content -LiteralPath (Join-Path $Directory 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert-Names @($package.PSObject.Properties | ForEach-Object { $_.Name }) @('name', 'version', 'private', 'type', 'exports')
-    Assert-Names @($package.exports.PSObject.Properties | ForEach-Object { $_.Name }) @('./tui')
+    Assert-JsonKeys @($package.PSObject.Properties | ForEach-Object { $_.Name }) @('name', 'version', 'private', 'type', 'exports')
+    Assert-JsonKeys @($package.exports.PSObject.Properties | ForEach-Object { $_.Name }) @('./tui')
     if ($package.name -cne 'iishko-tui' -or $package.version -cne $manifest.version -or $package.type -cne 'module' -or $package.private -ne $true -or $package.exports.'./tui' -cne './tui.js') {
         throw 'Invalid plugin package entrypoint.'
     }
@@ -76,7 +82,7 @@ function Assert-OpenCode {
     }
     $global:LASTEXITCODE = 0
     $versionText = (& $command.Source --version 2>&1 | Out-String).Trim()
-    $versionMatch = [regex]::Match($versionText, '^(?:opencode\s+)?(2\.\d+\.\d+)$')
+    $versionMatch = [regex]::Match($versionText, '^(?:opencode(?:\s+version)?\s+)?v?(2\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:\+[0-9A-Za-z.-]+)?$')
     if ($LASTEXITCODE -ne 0 -or -not $versionMatch.Success) {
         throw 'Cannot confirm a compatible stable OpenCode V2 version. Require >= 2.2.5; no OpenCode was downloaded or started.'
     }
@@ -93,7 +99,8 @@ try {
     Write-Host 'Only install code from a trusted sender. SHA-256 checks detect corruption, not a malicious sender.'
     Write-Host 'No credentials, provider config, cli.json or system execution policy will be changed.'
     Assert-PlainPath $PSScriptRoot
-    Assert-Names @(Get-ChildItem -LiteralPath $PSScriptRoot -Force | ForEach-Object { $_.Name }) @('README.md', 'windows-smoke.md', 'install.cmd', 'install.ps1', 'iishko-tui')
+    $rootNames = @(Get-ChildItem -LiteralPath $PSScriptRoot -Force | Where-Object { $_.Name -inotmatch '^(desktop\.ini|thumbs\.db)$' } | ForEach-Object { $_.Name })
+    Assert-FileNames $rootNames @('README.md', 'windows-smoke.md', 'install.cmd', 'install.ps1', 'iishko-tui')
     foreach ($name in @('README.md', 'windows-smoke.md', 'install.cmd', 'install.ps1')) {
         $path = Join-Path $PSScriptRoot $name
         Assert-PlainPath $path

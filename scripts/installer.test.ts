@@ -82,8 +82,22 @@ describe("release verifier", () => {
       await expect(verifyRelease(f.release)).rejects.toThrow("allowlist");
     } finally { await f.cleanup(); }
   });
-  test("source installer is ASCII for Windows PowerShell 5.1", async () => {
+  test("source installer is ASCII for Windows PowerShell 5.1 and anchors powershell.exe", async () => {
     expect(await readFile(join(root, "install/windows/install.ps1"), "utf8")).toMatch(/^[\x00-\x7f]+$/);
+    const cmd = await readFile(join(root, "install/windows/install.cmd"), "utf8");
+    expect(cmd).toContain("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  });
+  test("rejects single-backslash Windows user path leaks in bundle", async () => {
+    const f = await fixture();
+    try {
+      const leaked = "export default { note: 'C:\\Users\\alice\\project' };\n";
+      await writeFile(join(f.plugin, "tui.js"), leaked);
+      const manifestPath = join(f.plugin, "release-manifest.json");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      manifest.files["tui.js"] = createHash("sha256").update(leaked).digest("hex");
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      await expect(verifyRelease(f.release)).rejects.toThrow("source paths");
+    } finally { await f.cleanup(); }
   });
 });
 

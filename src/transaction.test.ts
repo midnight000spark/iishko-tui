@@ -364,4 +364,44 @@ describe("transaction apply", () => {
     finally { await chmod(path, 0o640) }
     expect(await readFile(path, "utf8")).toBe(before)
   }))
+
+  test("writes structured JSON lock metadata, preserves empty lock after completed write, and warns on >20 backups", async () => fixture(async (path, directory) => {
+    const preview = prepare(path)
+    let seenLock = ""
+    const observed = createTransaction({
+      rename,
+      write: async (handle, bytes) => {
+        if (typeof bytes === "string" && bytes.startsWith('{"token":')) seenLock = bytes
+        await handle.writeFile(bytes)
+      },
+    })
+    // Создаём 20 существующих бэкапов -> новый станет 21-м и вызовет предупреждение.
+    for (let idx = 0; idx < 20; idx += 1) {
+      await writeFile(`${path}.iishko-old-${idx}.bak`, "{}")
+    }
+    const res = await observed.applyUpdate(preview, preview.identity, options)
+    const parsedLock = JSON.parse(seenLock) as { token: string; pid: number; createdAt: number }
+    expect(parsedLock.token).toMatch(/^[a-f0-9-]{36}$/)
+    expect(parsedLock.pid).toBe(process.pid)
+    expect(typeof parsedLock.createdAt).toBe("number")
+    expect(res.warning).toContain("21 файлов бэкапов")
+
+    // Если после завершённой записи лока файл на том же inode обнулился (чужой пустой лок), removeOwned его НЕ удаляет.
+    await writeFile(path, before)
+    const preview2 = prepare(path)
+    const truncating = createTransaction({
+      rename,
+      write: async (handle, bytes) => {
+        await handle.writeFile(bytes)
+      },
+    })
+    await expect(truncating.applyUpdate(preview2, preview2.identity, {
+      ...options,
+      validate: async () => {
+        await writeFile(`${path}.iishko.lock`, "")
+        throw new Error("abort after lock truncated")
+      },
+    })).rejects.toThrow()
+    expect(await readFile(`${path}.iishko.lock`, "utf8")).toBe("")
+  }))
 })

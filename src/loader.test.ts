@@ -182,4 +182,28 @@ describe("bounded catalog responses", () => {
   test("text-only adapters still enforce byte limits, including multibyte text", async () => {
     await expect(createLoader(stub({ status: "я".repeat(2 * 1024 * 1024 + 1) }).http, SOURCES).load()).rejects.toThrow("4 MiB")
   })
+
+  test("timeout falls back to stale cache and uses redirect:error instead of mistaking timeout for user abort", async () => {
+    let calls = 0
+    const seenRedirects: string[] = []
+    const http: FetchLike = async (url, init) => {
+      calls += 1
+      seenRedirects.push(init.redirect)
+      if (calls <= 3) return stub().http(url, init)
+      return await new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })
+      })
+    }
+    const loader = createLoader(http, SOURCES, { ttlMs: 1, staleMs: 60_000, timeoutMs: 20 })
+    await loader.load()
+    expect(seenRedirects).toEqual(["error", "error", "error"])
+    const stale = await loader.load({ force: true })
+    expect(stale.stale).toBe(true)
+    expect(stale.warnings.join(" ")).toContain("таймаут запроса")
+
+    const noCache = createLoader(async (_url, init) => await new Promise((_, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })
+    }), SOURCES, { timeoutMs: 20 })
+    await expect(noCache.load()).rejects.toMatchObject({ name: "SiteError", code: "network", message: "таймаут запроса" })
+  })
 })

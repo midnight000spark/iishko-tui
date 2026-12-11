@@ -48,7 +48,7 @@ export async function verifyRelease(directory: string): Promise<void> {
     name: "iishko-tui", version: manifest.version, private: true, type: "module", exports: { "./tui": "./tui.js" },
   })) throw new Error("Release package must contain only the TUI entrypoint and identity");
   const bundle = await readFile(join(plugin, "tui.js"), "utf8");
-  if (/sourceMappingURL|\/home\/|\/Users\/|[A-Za-z]:\\\\Users\\\\|IISHKO_SECRET_SENTINEL_DO_NOT_SHIP/.test(bundle)) throw new Error("Bundle contains source paths, maps or build secret sentinel");
+  if (/sourceMappingURL|\/home\/|\/Users\/|[A-Za-z]:\\{1,2}Users\\{1,2}|IISHKO_SECRET_SENTINEL_DO_NOT_SHIP/.test(bundle)) throw new Error("Bundle contains source paths, maps or build secret sentinel");
   const imports = new Bun.Transpiler({ loader: "js", target: "bun" }).scan(bundle).imports;
   for (const item of imports) {
     if (item.path === "@opencode/plugin/tui" || /^(solid-js|@opentui\/[^/]+)(\/.*)?$/.test(item.path)) continue;

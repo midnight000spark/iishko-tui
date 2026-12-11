@@ -707,4 +707,41 @@ describe("showCatalog", () => {
     expect(events).toEqual(["load:site", "load:conservative", "save:conservative"])
     expect(fake.selects[3]?.title).toContain("ИИШКО · каталог")
   })
+
+  test("pickAccount показывает сохранённые ранги из storage, а не null", async () => {
+    const discoveredAccounts: readonly Account[] = [
+      { id: "v2", label: "V2", providerID: "reformbossV2", rank: null },
+      { id: "v1", label: "V1", providerID: "reformbossV1", rank: null },
+    ]
+    const fake = fakeUi(async (call, index) => {
+      if (index === 0) trigger(call, "ctrl+a")
+      return undefined
+    })
+    await showCatalog(deps(fake.ui, {
+      accounts: discoveredAccounts,
+      ranks: { v2: "t3", v1: "t2" },
+    }))
+    const accountPicker = fake.selects[1]
+    expect(accountPicker?.title).toBe("Аккаунт ИИШКО")
+    expect(accountPicker?.options.map((opt) => [opt.value, opt.description])).toEqual([
+      ["v2", "Профи"],
+      ["v1", "Актив"],
+    ])
+  })
+
+  test("пустой результат фильтров предлагает сброс/повтор вместо мгновенного закрытия", async () => {
+    const fake = fakeUi(async (_call, index) => {
+      if (index === 0) return undefined // закрываем editFilters, список всё ещё пуст
+      if (index === 1) return "reset" // сбрасываем фильтры из меню действий
+      return undefined // выходим из каталога уже после восстановления списка
+    })
+    const catalog = fixture()
+    await showCatalog(deps(fake.ui, {
+      accounts: [{ id: "v2", label: "V2", providerID: "reformbossV2", rank: "t4" }],
+      loader: fakeLoader({ ...catalog, models: [catalog.models[0]!] }).loader, // m-up только t1..t3 -> 0 на t4
+    }))
+    expect(fake.selects[1]?.title).toContain("Ничего не найдено")
+    expect(fake.selects[2]?.title).toContain("ИИШКО · каталог")
+    expect(fake.selects[2]?.options).toHaveLength(1)
+  })
 })

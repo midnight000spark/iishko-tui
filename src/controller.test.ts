@@ -246,6 +246,138 @@ describe("exclusive operation and lifetime", () => {
 })
 
 describe("safe local refresh", () => {
+  test("unknown UI errors cannot forge a trusted stage or expose their text", async () => {
+    const f = fixture()
+    const controller = createController({ ...f.deps, ui: { ...f.ui, select: async () => {
+      throw Object.assign(new Error("secret UI diagnostic"), { stage: "write" })
+    } } })
+    await controller.menu()
+    expect(f.toasts[0]?.message).toContain("операцию интерфейса")
+    expect(f.toasts[0]?.message).not.toContain("бэкап")
+    expect(f.toasts[0]?.message).not.toContain("secret")
+  })
+
+  test("rank storage failure is identified before mode, network or config write", async () => {
+    const f = fixture({ save: async () => { throw new Error("secret storage path") } })
+    await f.controller.refresh()
+    expect(f.selects).toHaveLength(1)
+    expect(f.calls.loads).toHaveLength(0)
+    expect(f.calls.reads).toHaveLength(0)
+    expect(f.calls.applies).toHaveLength(0)
+    expect(f.toasts.at(-1)?.message).toContain("внутреннем хранилище OpenCode")
+    expect(f.toasts.at(-1)?.message).not.toContain("baseURL")
+    expect(JSON.stringify([f.toasts, f.alerts])).not.toContain("secret storage path")
+  })
+
+  test("public catalog connection refusal never blames provider configuration or writes", async () => {
+    const f = fixture({ loader: { load: async () => { throw Object.assign(new Error("secret ECONNREFUSED payload"), { code: "ECONNREFUSED" }) } } })
+    await f.controller.refresh()
+    expect(f.calls.saves).toHaveLength(1)
+    expect(f.selects).toHaveLength(2)
+    expect(f.calls.prepared).toHaveLength(0)
+    expect(f.confirms).toHaveLength(0)
+    expect(f.calls.applies).toHaveLength(0)
+    expect(f.toasts.at(-1)?.message).toContain("публичные данные каталога reformboss.com")
+    expect(f.toasts.at(-1)?.message).toContain("менять baseURL провайдера по этой ошибке не нужно")
+    expect(JSON.stringify([f.toasts, f.alerts])).not.toContain("secret")
+  })
+
+  for (const kind of ["schema", "modelSchema"] as const) {
+    test(`${kind} download failure has a fixed schema message without leaking the response`, async () => {
+      const f = fixture()
+      const load = f.deps.documents.load
+      const controller = createController({ ...f.deps, documents: { load: async (requested, signal) => {
+        if (requested === kind) throw new Error("secret schema response")
+        return load(requested, signal)
+      } } })
+      await controller.refresh()
+      expect(f.calls.prepared).toHaveLength(0)
+      expect(f.calls.applies).toHaveLength(0)
+      expect(f.toasts.at(-1)?.message).toContain("официальную схему")
+      expect(f.toasts.at(-1)?.message).not.toContain("secret")
+    })
+  }
+
+  test("plan and write failures have distinct safe messages", async () => {
+    for (const stage of ["plan", "write"] as const) {
+      const failure = () => { throw new Error("secret transaction data") }
+      const f = fixture(stage === "plan" ? { build: failure } : { apply: failure })
+      await f.controller.refresh()
+      expect(f.toasts.at(-1)?.message).toContain(stage === "plan" ? "подготовить безопасный предпросмотр" : "проверьте файл и бэкап")
+      expect(f.toasts.at(-1)?.message).not.toContain("secret")
+      expect(f.confirms).toHaveLength(stage === "plan" ? 0 : 1)
+    }
+  })
+
+  test("catalog browsing preserves storage and loader error stages", async () => {
+    for (const stage of ["settings", "catalog"] as const) {
+      const failure = async () => { throw new Error("secret browsing data") }
+      const f = fixture({ ...(stage === "settings" ? { save: failure } : { loader: { load: failure } }),
+        catalog: async (deps) => {
+          if (stage === "settings") await deps.saveRank("alpha", "t3")
+          else await deps.loader.load()
+        } })
+      await f.controller.catalog()
+      expect(f.toasts.at(-1)?.message).toContain(stage === "settings" ? "внутреннем хранилище" : "публичные данные каталога")
+      expect(f.toasts.at(-1)?.message).not.toContain("secret")
+    }
+  })
+
+  test("real catalog forwards loader failure to the fixed controller diagnostic", async () => {
+    const f = fixture({ loader: { load: async () => { throw new Error("secret catalog response") } } })
+    await f.controller.catalog()
+    expect(f.alerts).toHaveLength(0)
+    expect(f.toasts).toHaveLength(1)
+    expect(f.toasts[0]?.message).toContain("публичные данные каталога reformboss.com")
+    expect(f.toasts[0]?.message).not.toContain("operation stage failed")
+    expect(f.toasts[0]?.message).not.toContain("secret")
+    expect(f.calls.applies).toHaveLength(0)
+  })
+
+  test("real catalog forwards rank persistence failure without blaming the website", async () => {
+    const f = fixture({ state: () => ({ ranks: { alpha: "t3" }, priority: "site" }),
+      save: async () => { throw new Error("secret storage path") } })
+    let selections = 0
+    const controller = createController({ ...f.deps, ui: { ...f.ui,
+      select: async <Value>(input: SelectInput<Value>) => {
+        selections++
+        if (input.actions) {
+          const rank = input.actions.find((action) => action.bind === "ctrl+g")
+          expect(rank).toBeDefined()
+          rank!.onTrigger()
+          return undefined
+        }
+        expect(input.title).toContain("Ранг аккаунта")
+        return "t2" as Value
+      },
+    } })
+    await controller.catalog()
+    expect(selections).toBe(2)
+    expect(f.calls.clears).toBe(1)
+    expect(f.alerts).toHaveLength(0)
+    expect(f.toasts).toHaveLength(1)
+    expect(f.toasts[0]?.message).toContain("внутреннем хранилище OpenCode")
+    expect(f.toasts[0]?.message).not.toContain("operation stage failed")
+    expect(f.toasts[0]?.message).not.toContain("secret")
+    expect(f.toasts[0]?.message).not.toContain("каталога reformboss.com")
+    expect(f.calls.applies).toHaveLength(0)
+  })
+
+  test("real catalog remains silent on disposal while loading", async () => {
+    const pending = deferred<CatalogLoad>()
+    const entered = deferred<void>()
+    const f = fixture({ loader: { load: async () => { entered.resolve(); return pending.promise } } })
+    const operation = f.controller.catalog()
+    await entered.promise
+    f.controller.dispose()
+    await operation
+    pending.resolve(loaded())
+    await pending.promise
+    expect(f.toasts).toHaveLength(0)
+    expect(f.alerts).toHaveLength(0)
+    expect(f.selects).toHaveLength(0)
+  })
+
   for (const consent of [false, undefined]) {
     test(`confirmation ${String(consent)} never writes`, async () => {
       const f = fixture()
@@ -300,6 +432,7 @@ describe("safe local refresh", () => {
     expect(f.confirms).toHaveLength(0)
     expect(f.calls.applies).toHaveLength(0)
     expect(f.toasts.at(-1)?.variant).toBe("error")
+    expect(f.toasts.at(-1)?.message).toContain("устаревшие данные")
   })
 
   test("schema failure blocks preparation, consent and apply", async () => {
@@ -309,6 +442,7 @@ describe("safe local refresh", () => {
     expect(f.calls.prepared).toHaveLength(0)
     expect(f.confirms).toHaveLength(0)
     expect(f.calls.applies).toHaveLength(0)
+    expect(f.toasts.at(-1)?.message).toContain("официальную схему")
   })
 
   test("changed local endpoint is refused before public requests", async () => {

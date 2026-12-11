@@ -59,6 +59,7 @@ export async function discoverAccounts(options: DiscoveryOptions = {}): Promise<
   const home = options.home ?? homedir()
   const globalRoot = join(env["XDG_CONFIG_HOME"] || join(home, ".config"), "opencode")
   const allowedRoots = [globalRoot, ...(env["OPENCODE_CONFIG_DIR"] ? [env["OPENCODE_CONFIG_DIR"]] : [])].map((root) => resolve(root))
+  const envConfig = env["OPENCODE_CONFIG"] ? resolve(env["OPENCODE_CONFIG"]) : undefined
   const explicit = options.configPath === undefined ? undefined : resolve(options.configPath)
   for (const path of options.paths ?? configPaths(options)) {
     options.signal?.throwIfAborted()
@@ -72,7 +73,11 @@ export async function discoverAccounts(options: DiscoveryOptions = {}): Promise<
       owners.set(providerID, (owners.get(providerID) ?? 0) + 1)
       const provider = record(raw)
       if (provider === undefined || !isIishko(provider)) continue
-      if (explicit !== undefined ? explicit !== resolve(path) : !allowedRoots.includes(resolve(dirname(path)))) continue
+      const resolvedPath = resolve(path)
+      const allowedTarget = explicit !== undefined
+        ? explicit === resolvedPath
+        : allowedRoots.includes(resolve(dirname(path))) || (envConfig !== undefined && resolvedPath === envConfig)
+      if (!allowedTarget) continue
       const models = record(provider["models"])
       if (models === undefined || provider["canonical"] !== undefined) {
         throw new Error(`Аккаунт ${safeLabel(providerID)}: нужны явно заданные models без наследования canonical.`)

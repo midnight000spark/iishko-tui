@@ -89,24 +89,185 @@ export function parseRanksJson(raw: unknown): RankMap {
   return ranks
 }
 
+const VOID_HTML_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+])
+
+interface HtmlCell {
+  readonly code: string[]
+  readonly plain: string[]
+  readonly all: string[]
+}
+
 /** Разбирает серверную таблицу `/pricing`: последняя ячейка строки — ранги. */
 export function parseRanksHtml(html: string): RankMap {
   if (html.length > MAX_DOCUMENT_BYTES) throw new SiteError("shape", "слишком большой каталог рангов")
+  const tables = parseHtmlTables(html)
+  const isPricingTable = (rows: readonly (readonly HtmlCell[])[]) =>
+    rows.slice(0, 3).some((row) => row[0] !== undefined && cellModelName(row[0]) === "Модель")
+  const headerTables = tables.filter(isPricingTable)
+  const hasHeader = headerTables.length > 0
+  const targetTables = hasHeader ? headerTables : tables
+
   const ranks: Map<string, readonly Rank[]> = new Map()
-  for (const row of html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)) {
-    const body = row[1] ?? ""
-    const cells = [...body.matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/g)].map((cell) =>
-      strip(cell[1] ?? ""),
-    )
-    const id = modelId(cells[0])
-    if (cells.length !== 6 || id === undefined || id === "Модель") continue
-    const last = cells[cells.length - 1] ?? ""
-    const found = RANKS.filter((rank) => last.includes(RANK_LABELS[rank]))
-    if (ranks.has(id)) throw new SiteError("shape", "повторяющиеся id рангов сайта")
-    if (ranks.size >= MAX_MODELS) throw new SiteError("shape", "слишком много рангов")
-    ranks.set(id, found)
+  for (const rows of targetTables) {
+    for (const row of rows) {
+      if (row.length < 2) continue
+      const first = row[0]
+      if (first === undefined) continue
+      const rawId = cellModelName(first)
+      const id = modelId(rawId)
+      if (id === undefined || id === "Модель") continue
+      const last = row[row.length - 1]?.all.join(" ") ?? ""
+      const found = RANKS.filter((rank) => last.includes(RANK_LABELS[rank]))
+      // В режиме без заголовка «Модель» требуем правдоподобную строку таблицы тарифов.
+      if (!hasHeader && row.length !== 6 && found.length === 0) continue
+      if (ranks.has(id)) throw new SiteError("shape", "повторяющиеся id рангов сайта")
+      if (ranks.size >= MAX_MODELS) throw new SiteError("shape", "слишком много рангов")
+      ranks.set(id, found)
+    }
   }
   return ranks
+}
+
+function cellModelName(cell: HtmlCell): string | undefined {
+  return cell.code[0] ?? cell.plain[0] ?? cell.all[0]
+}
+
+/** Zero-dependency HTML5-токенизатор таблиц: кавычки в атрибутах, незакрытые теги, `<code>` и бейджи. */
+function parseHtmlTables(html: string): HtmlCell[][][] {
+  const tables: HtmlCell[][][] = []
+  const stack: HtmlCell[][][] = []
+  let row: HtmlCell[] | undefined
+  let cell: HtmlCell | undefined
+  let buf = ""
+  let codeDepth = 0
+  let badgeDepth = 0
+
+  const flush = () => {
+    if (cell === undefined || buf === "") return
+    const text = decode(buf).trim()
+    buf = ""
+    if (text === "") return
+    cell.all.push(text)
+    if (codeDepth > 0) cell.code.push(text)
+    else if (badgeDepth === 0) cell.plain.push(text)
+  }
+  const closeCell = () => {
+    if (cell === undefined) return
+    flush()
+    row?.push(cell)
+    cell = undefined
+    codeDepth = 0
+    badgeDepth = 0
+  }
+  const closeRow = () => {
+    closeCell()
+    if (row === undefined) return
+    stack[stack.length - 1]?.push(row)
+    row = undefined
+  }
+  const closeTable = () => {
+    closeRow()
+    const popped = stack.pop()
+    if (popped !== undefined) tables.push(popped)
+  }
+
+  let i = 0
+  const len = html.length
+  while (i < len) {
+    const lt = html.indexOf("<", i)
+    if (lt === -1) {
+      if (cell !== undefined) buf += html.slice(i)
+      break
+    }
+    if (lt > i && cell !== undefined) buf += html.slice(i, lt)
+    if (html.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4)
+      i = end === -1 ? len : end + 3
+      continue
+    }
+    const end = findTagEnd(html, lt + 1)
+    if (end === -1) break
+    const rawTag = html.slice(lt + 1, end).trim()
+    i = end + 1
+    if (rawTag === "" || rawTag.startsWith("!") || rawTag.startsWith("?")) continue
+
+    const closing = rawTag.startsWith("/")
+    const body = closing ? rawTag.slice(1).trim() : rawTag
+    const selfClosing = !closing && body.endsWith("/")
+    const clean = selfClosing ? body.slice(0, -1).trim() : body
+    const nameMatch = /^([a-zA-Z][a-zA-Z0-9:-]*)/.exec(clean)
+    if (!nameMatch) continue
+    const tag = nameMatch[1]!.toLowerCase()
+    const attrText = clean.slice(nameMatch[0].length)
+
+    if (!closing && (tag === "script" || tag === "style")) {
+      const closeRe = new RegExp(`</${tag}\\b[^>]*>`, "gi")
+      closeRe.lastIndex = i
+      const m = closeRe.exec(html)
+      i = m ? closeRe.lastIndex : len
+      continue
+    }
+
+    if (!closing) {
+      if (tag === "table") {
+        stack.push([])
+      } else if (tag === "tr") {
+        if (stack.length === 0) stack.push([])
+        closeRow()
+        row = []
+      } else if (tag === "td" || tag === "th") {
+        if (row === undefined) {
+          if (stack.length === 0) stack.push([])
+          row = []
+        }
+        closeCell()
+        cell = { code: [], plain: [], all: [] }
+        buf = ""
+      } else if (cell !== undefined && !selfClosing && !VOID_HTML_TAGS.has(tag)) {
+        flush()
+        if (tag === "code") codeDepth += 1
+        else if (badgeDepth > 0) badgeDepth += 1
+        else if (hasBadgeClass(attrText)) badgeDepth = 1
+      }
+    } else {
+      if (tag === "td" || tag === "th") closeCell()
+      else if (tag === "tr") closeRow()
+      else if (tag === "table") closeTable()
+      else if (cell !== undefined && !VOID_HTML_TAGS.has(tag)) {
+        flush()
+        if (tag === "code") {
+          if (codeDepth > 0) codeDepth -= 1
+        } else if (badgeDepth > 0) {
+          badgeDepth -= 1
+        }
+      }
+    }
+  }
+  while (stack.length > 0) closeTable()
+  return tables
+}
+
+function findTagEnd(html: string, start: number): number {
+  let quote: string | null = null
+  for (let i = start; i < html.length; i += 1) {
+    const ch = html[i]!
+    if (quote !== null) {
+      if (ch === quote) quote = null
+    } else if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === ">") {
+      return i
+    }
+  }
+  return -1
+}
+
+function hasBadgeClass(attrs: string): boolean {
+  const match = /(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attrs)
+  const value = match?.[1] ?? match?.[2] ?? match?.[3] ?? ""
+  return value.toLowerCase().split(/\s+/).includes("badge")
 }
 
 function parseModel(raw: unknown): MeasuredModel {
@@ -142,17 +303,24 @@ function kindOf(value: unknown): ModelKind {
   return value === "chat" || value === "image" || value === "video" ? value : "other"
 }
 
-function strip(value: string): string {
-  return decode(value.replace(/<[^>]*>/g, ""))
+const NAMED_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
 }
 
 function decode(value: string): string {
-  return value
-    .replaceAll("&amp;", "&")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'")
+  return value.replace(/&(?:([a-zA-Z]+)|#(\d+)|#x([0-9a-fA-F]+));/g, (raw, name?: string, dec?: string, hex?: string) => {
+    if (name !== undefined) return Object.hasOwn(NAMED_ENTITIES, name) ? NAMED_ENTITIES[name]! : raw
+    const code = dec !== undefined ? Number.parseInt(dec, 10) : hex !== undefined ? Number.parseInt(hex, 16) : -1
+    if (code >= 0x20 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)) {
+      return code === 0xa0 ? " " : String.fromCodePoint(code)
+    }
+    return raw
+  })
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

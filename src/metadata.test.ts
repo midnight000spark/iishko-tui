@@ -121,14 +121,17 @@ describe("renderModels limit resolution", () => {
     expect(result.warnings).toHaveLength(3)
   })
 
-  test("preferred vendor exact then normalized beats reseller maxima", () => {
+  test("canonical family vendor beats third-party aggregators and other preferred providers for both name and limit", () => {
     const catalog = {
-      reseller: row("zai-org/GLM-5.3", 9_000_000, 9_000_000),
-      zai: row("glm-5.3", 200_000, 32_000),
-      openai: row("glm-5.3", 100_000, 10_000),
+      reseller: row("zai-org/GLM-5.3", 9_000_000, 9_000_000, "Reseller GLM"),
+      zai: row("glm-5.3", 200_000, 32_000, "GLM-5.3"),
+      openai: row("glm-5.3", 100_000, 10_000, "OpenAI GLM"),
+      alibaba: row("kimi-k3", 131_072, 8_192, "Alibaba Kimi"),
+      moonshotai: row("kimi-k3", 262_144, 32_768, "Kimi K3"),
     }
-    const result = renderModels(["zai-org/GLM-5.3"], {}, catalog)
-    expect(result.models["zai-org/GLM-5.3"]).toEqual({ name: "zai-org/GLM-5.3", limit: { context: 100_000, output: 10_000 } })
+    const result = renderModels(["zai-org/GLM-5.3", "kimi-k3"], {}, catalog)
+    expect(result.models["zai-org/GLM-5.3"]).toEqual({ name: "GLM-5.3", limit: { context: 200_000, output: 32_000 } })
+    expect(result.models["kimi-k3"]).toEqual({ name: "Kimi K3", limit: { context: 262_144, output: 32_768 } })
     expect(result.warnings).toEqual([])
   })
 
@@ -145,9 +148,9 @@ describe("renderModels limit resolution", () => {
     expect(result.warnings).toEqual(["m: secondary models.dev limit source (mode)", "m: limit sources spread 4.0x"])
   })
 
-  test("without a repeated pair uses component medians and truncates halves", () => {
+  test("without a repeated pair picks a real observed median pair instead of synthesizing numbers", () => {
     const result = renderModels(["m"], {}, { a: row("m", 101, 11), b: row("m", 200, 20) }, undefined, SECONDARY)
-    expect(result.models.m).toEqual({ name: "m", limit: { context: 150, output: 15 } })
+    expect(result.models.m).toEqual({ name: "m", limit: { context: 101, output: 11 } })
     expect(result.warnings).toEqual(["m: secondary models.dev limit source (median)"])
   })
 

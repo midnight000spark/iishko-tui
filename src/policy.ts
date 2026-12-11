@@ -43,13 +43,27 @@ export const DEFAULT_POLICY: CandidatePolicy = Object.freeze({
 })
 
 const VERSIONS: Readonly<Record<string, RegExp>> = {
-  deepseek: /deepseek[-_/]?(?:v)?(\d+)(?:[.\-](\d+))?/,
-  glm: /glm[-_/]?(\d+)(?:[.\-](\d+))?/,
-  kimi: /kimi[-_/]?(?:k)?(\d+)(?:[.\-](\d+))?/,
-  qwen: /qwen[-_/]?(\d+)(?:[.\-](\d+))?/,
+  deepseek: /deepseek[-_/]?(?:v)?(\d+)(?:\.(\d+)|-(0|[1-9]|1\d)(?=$|[-_/.]))?/,
+  glm: /glm[-_/]?(\d+)(?:\.(\d+)|-(0|[1-9]|1\d)(?=$|[-_/.]))?/,
+  kimi: /kimi[-_/]?(?:k)?(\d+)(?:\.(\d+)|-(0|[1-9]|1\d)(?=$|[-_/.]))?/,
+  qwen: /qwen[-_/]?(\d+)(?:\.(\d+)|-(0|[1-9]|1\d)(?=$|[-_/.]))?/,
 }
 
-/** Pure parity with the supported Python candidate rules; drop beats keep. */
+function selectFamily(normalized: string): readonly [string, string] | undefined {
+  const basename = normalized.split("/").at(-1) ?? normalized
+  const baseHits = Object.keys(VERSIONS)
+    .map((family) => [basename.indexOf(family), family] as const)
+    .filter(([index]) => index >= 0)
+    .sort((a, b) => a[0] - b[0])
+  if (baseHits[0]) return [baseHits[0][1], basename]
+  const fullHits = Object.keys(VERSIONS)
+    .map((family) => [normalized.indexOf(family), family] as const)
+    .filter(([index]) => index >= 0)
+    .sort((a, b) => a[0] - b[0])
+  return fullHits[0] ? [fullHits[0][1], normalized] : undefined
+}
+
+/** Pure candidate rules aligned across Python and TUI; drop beats keep. */
 export function candidate(model: string, policy: CandidatePolicy = DEFAULT_POLICY): boolean {
   if (policy.alwaysDrop?.includes(model)) return false
   if (policy.alwaysKeep?.includes(model)) return true
@@ -57,20 +71,25 @@ export function candidate(model: string, policy: CandidatePolicy = DEFAULT_POLIC
   if (!policy.includeFamilies.some((family) => normalized.includes(family))) return false
   const patterns = [policy.junkRegex, policy.smallRegex, policy.modalityRegex, policy.dropRegex]
   if (patterns.some((source) => new RegExp(source, "i").test(model))) return false
-  const size = /(?:^|[-_/.])(\d+(?:\.\d+)?)b(?=$|[-_/.])/i.exec(model)
-  if (size && Number(size[1]) < policy.sizeMinB && !policy.sizeExceptions.includes(model)) {
+  const sizesB = [...model.matchAll(/(?:^|[-_/.])(\d+(?:\.\d+)?)b(?=$|[-_/.])/gi)].map((m) => Number(m[1]))
+  // 10M..999M — мегапараметры (<1B), не затрагивая контекстные суффиксы 1m/2m/2.5m.
+  const sizesM = [...model.matchAll(/(?:^|[-_/.])([1-9]\d{1,2})m(?=$|[-_/.])/gi)].map((m) => Number(m[1]) / 1000)
+  const allSizes = [...sizesB, ...sizesM]
+  if (allSizes.length > 0 && Math.min(...allSizes) < policy.sizeMinB && !policy.sizeExceptions.includes(model)) {
     return false
   }
-  for (const [family, pattern] of Object.entries(VERSIONS)) {
-    if (!normalized.includes(family)) continue
-    const version = pattern.exec(normalized)
+  const selected = selectFamily(normalized)
+  if (selected !== undefined) {
+    const [family, primary] = selected
+    const pattern = VERSIONS[family]!
+    const version = pattern.exec(primary) ?? pattern.exec(normalized)
     const floor = policy.floorVersions[family]
     if (!version || !floor) return false
     const major = Number(version[1])
-    const minor = Number(version[2] ?? 0)
+    const minor = Number(version[2] ?? version[3] ?? 0)
     return major > floor[0] || (major === floor[0] && minor >= floor[1])
   }
-  return policy.otherAllowlist.includes(model)
+  return policy.otherAllowlist.some((item) => item.toLowerCase() === normalized)
 }
 
 const NAMESPACES = new Set([
